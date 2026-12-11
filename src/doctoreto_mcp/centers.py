@@ -10,7 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from .doctor import service
-from .http import API, ROOT, ApiError, fetch
+from .http import API, ApiError, fetch
 from .registry import tool
 from .search import (
     PLACE_TYPES,
@@ -66,9 +66,9 @@ async def dt_search_centers(
 ) -> dict[str, Any]:
     """Find hospitals, clinics, infirmaries, laboratories, imaging centers and pharmacies with filters.
 
-    Cards have the hash `id` for dt_center. With near_lat/near_lon: a square around the point sorted by distance
-    (dense areas return part of the centers, the rest counted in `more_in_area`). Otherwise `limit` cuts the
-    upstream page (`on_page`). Next: dt_center, dt_reviews(of='center').
+    Cards have the hash `id` for dt_center. With near_lat/near_lon: sort the first 100 matches in a square by
+    distance, with additional matches counted in `more_in_area`. Otherwise `limit` cuts the upstream page
+    (`on_page`). Next: dt_center, dt_reviews(of='center').
     """
     if neighborhood and not city:
         raise ToolError("neighborhood needs city too, e.g. city='tehran', neighborhood='pasdaran'.")
@@ -86,28 +86,33 @@ async def dt_search_centers(
         "active_laboratories": "true" if online_lab_admission else None,
     }
     if near_lat is None or near_lon is None:
-        data = await fetch(f"{ROOT}/search/places", {**params, "page": page}) or {}
+        data = await fetch(f"{API}/places", {**params, "page": page}) or {}
         rows = data.get("data") or []
         return {**pages(data), "on_page": len(rows), "centers": [center_card(c) for c in rows[:limit]]}
 
     dlat = radius_km / 111.0
     dlon = radius_km / (111.0 * math.cos(math.radians(near_lat)))
+    min_lat, max_lat = round(near_lat - dlat, 6), round(near_lat + dlat, 6)
+    min_lon, max_lon = round(near_lon - dlon, 6), round(near_lon + dlon, 6)
     box = {
-        "min_latitude": round(near_lat - dlat, 6),
-        "max_latitude": round(near_lat + dlat, 6),
-        "min_longitude": round(near_lon - dlon, 6),
-        "max_longitude": round(near_lon + dlon, 6),
-        "zoom": 15 if radius_km <= 1 else 14 if radius_km <= 3 else 13 if radius_km <= 7 else 12,
+        "min_latitude": min_lat,
+        "max_latitude": max_lat,
+        "min_longitude": min_lon,
+        "max_longitude": max_lon,
     }
-    data = await fetch(f"{ROOT}/search/places-geo", {**params, **box}) or {}
-    cards = [center_card(c) for c in data.get("data") or []]
-    for c in cards:
-        c["distance_km"] = _km(near_lat, near_lon, c["lat"], c["lon"])
-    cards.sort(key=lambda c: c["distance_km"] if c["distance_km"] is not None else 1e9)
-    return {
-        "centers": cards[:limit],
-        "more_in_area": sum(k.get("count") or 0 for k in data.get("clusters") or []),
-    }
+    # shortcut: sort a single page of candidates, fetch further pages if exhaustive nearest results are needed.
+    data = await fetch(f"{API}/places", {**params, **box, "per_page": 100}) or {}
+    rows = data.get("data") or []
+    cards = []
+    for row in rows:
+        card = center_card(row)
+        lat, lon = card["lat"], card["lon"]
+        if lat is not None and lon is not None and min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
+            card["distance_km"] = _km(near_lat, near_lon, lat, lon)
+            cards.append(card)
+    cards.sort(key=lambda c: c["distance_km"])
+    more = max(0, (data.get("total") or 0) - len(rows)) + max(0, len(cards) - limit)
+    return {"centers": cards[:limit], "more_in_area": more}
 
 
 @tool("Center details")

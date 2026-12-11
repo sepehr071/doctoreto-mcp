@@ -1,6 +1,8 @@
 import pytest
 from conftest import live_call as call
 
+from doctoreto_mcp.search import now
+
 pytestmark = [pytest.mark.anyio, pytest.mark.live]
 
 DOCTOR = "xqbEWZ"  # cardiologist in Tehran: two offices and a phone consultation, 400+ reviews
@@ -19,11 +21,18 @@ async def test_dt_free_slots(client):
     found = await call(
         client, "dt_search_doctors", {"city": "tehran", "has_free_slot": True, "sort": "earliest", "limit": 5}
     )
-    doctor = await call(client, "dt_doctor", {"doctor": found["doctors"][0]["id"]})
-    service = next(s for s in doctor["services"] if s["next_free"])
-    data = await call(client, "dt_free_slots", {"consultation_id": service["consultation_id"], "days": 10})
-    assert data["free_total"] > 0 and data["days"][0]["free"]
-    assert all(d["date"] >= data["checked"][:10] for d in data["days"])
+    for candidate in found.get("doctors", []):
+        doctor = await call(client, "dt_doctor", {"doctor": candidate["id"]})
+        current = now().isoformat(" ", timespec="minutes")
+        for service in doctor.get("services", []):
+            if (service.get("next_free") or "") < current:
+                continue
+            data = await call(client, "dt_free_slots", {"consultation_id": service["consultation_id"], "days": 10})
+            if data["free_total"]:
+                assert any(day.get("free") for day in data["days"])
+                assert all(day["date"] >= data["checked"][:10] for day in data["days"])
+                return
+    pytest.fail("No consultation among the first five search results had a future free slot.")
 
 
 async def test_dt_reviews(client):
