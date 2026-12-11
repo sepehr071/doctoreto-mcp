@@ -24,7 +24,7 @@ API = "https://api.doctoreto.com/api/web/patient/v1"
 ROOT = "https://api.doctoreto.com"  # center search and map live here, without the /api/... prefix
 SITE = "https://doctoreto.com"
 STATICS = "https://statics.doctoreto.com"  # image proxy for s3:// avatar paths
-BLOG = f"{SITE}/blog/wp-json/wp/v2"
+BLOG = f"{SITE}/blog/"
 
 HEADERS = {
     # User-Agent, sec-ch-ua and TLS come from the impersonated Chrome profile (see _get_client).
@@ -148,20 +148,20 @@ def _host_headers(host: str | None) -> dict[str, str]:
     return {"Origin": SITE, "Referer": f"{SITE}/", "sec-fetch-site": "same-site", "app-version": "2.0.0"}
 
 
-async def fetch(url: str, params: dict[str, Any] | None = None, ttl: float = 0) -> Any:
-    """GET an endpoint and return the parsed JSON body with the `{items, ...}` envelope unwrapped.
+async def fetch(url: str, params: dict[str, Any] | None = None, ttl: float = 0, *, html_page: bool = False) -> Any:
+    """GET an endpoint and return parsed JSON, or a public magazine page as HTML.
 
     `ttl` (seconds) caches the body for static lookups (specialities, cities, insurances); callers get a copy.
     A timeout, network error, 5xx or 429 is retried up to MAX_RETRIES times with jittered exponential backoff,
     or after Retry-After when sent (every call is an idempotent GET). Other 4xx (403 too) are never retried.
     """
     params = {k: v for k, v in (params or {}).items() if v is not None}
-    key = (url, tuple(sorted((k, str(v)) for k, v in params.items())))
+    key = (url, tuple(sorted((k, str(v)) for k, v in params.items())), html_page)
     if ttl and (hit := _cache.get(key)) and hit[0] > time.monotonic():
         return copy.deepcopy(hit[1])
     for attempt in range(MAX_RETRIES + 1):
         try:
-            body = await _get(url, params)
+            body = await _get(url, params, html_page=html_page)
             break
         except ApiError as e:
             if attempt == MAX_RETRIES or (e.status is not None and e.status < 500 and e.status != 429):
@@ -173,11 +173,16 @@ async def fetch(url: str, params: dict[str, Any] | None = None, ttl: float = 0) 
     return body
 
 
-async def _send(client: httpx.AsyncClient, limit: asyncio.Semaphore, url: str, params: dict[str, Any], host):
+async def _send(
+    client: httpx.AsyncClient, limit: asyncio.Semaphore, url: str, params: dict[str, Any], host, *, html_page: bool
+):
     try:
         async with limit:
             await asyncio.sleep(random.uniform(*JITTER))
-            return await client.get(url, params=params, headers=_host_headers(host))
+            headers = _host_headers(host)
+            if html_page:
+                headers.update({"Accept": "text/html", "sec-fetch-dest": "document", "sec-fetch-mode": "navigate"})
+            return await client.get(url, params=params, headers=headers, follow_redirects=not html_page)
     except httpx.TimeoutException as e:
         raise ApiError(f"{host} did not answer in time. Try again in a moment.") from e
     except httpx.RequestError as e:
@@ -232,20 +237,24 @@ async def _clear_challenge(client: httpx.AsyncClient) -> None:
         _cleared = (client, time.monotonic())
 
 
-async def _get(url: str, params: dict[str, Any]) -> Any:
+async def _get(url: str, params: dict[str, Any], *, html_page: bool = False) -> Any:
     client, limit = _get_client()
     host = urlsplit(url).hostname
-    r = await _send(client, limit, url, params, host)
-    if _is_challenge(r):
+    r = await _send(client, limit, url, params, host, html_page=html_page)
+    if not html_page and _is_challenge(r):
         _next_proxy(client)
         client, limit = _get_client()
         await _clear_challenge(client)
-        r = await _send(client, limit, url, params, host)  # one retry; a second block is final
+        r = await _send(client, limit, url, params, host, html_page=html_page)
         if _is_challenge(r):
             _next_proxy(client)
 
-    if r.status_code >= 400:
+    if r.status_code >= 400 or (html_page and 300 <= r.status_code < 400):
         raise ApiError(_status_message(r, host), r.status_code, _retry_after(r))
+    if html_page:
+        if "text/html" not in r.headers.get("content-type", ""):
+            raise ApiError(f"{host} returned a non-HTML response (HTTP {r.status_code}).", r.status_code)
+        return r.text
     if r.status_code == 204 or not r.content:  # some lookups answer 204 for "no data"
         return None
     try:

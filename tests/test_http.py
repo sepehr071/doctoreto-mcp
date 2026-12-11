@@ -13,15 +13,23 @@ OK = {"items": [{"a": 1}], "message": "", "errors": None}
 
 async def test_headers_per_host(api):
     api["/api/web/patient/v1/x"] = OK
-    api["/blog/wp-json/wp/v2/posts"] = []
+    api["/blog/"] = lambda request: httpx.Response(200, text="<html>", headers={"Content-Type": "text/html"})
     await http.fetch(f"{http.API}/x")
-    await http.fetch(f"{http.BLOG}/posts")
+    await http.fetch(http.BLOG, html_page=True)
     h = api.calls[0].headers
     assert h["Origin"] == "https://doctoreto.com" and h["sec-fetch-site"] == "same-site" and h["app-version"] == "2.0.0"
     assert h["Accept-Language"].startswith("fa-IR") and h["sec-fetch-mode"] == "cors"
     assert "User-Agent" not in h or "Chrome" not in h["User-Agent"]  # the UA comes from the impersonated profile
     b = api.calls[1].headers
     assert b["sec-fetch-site"] == "same-origin" and "Origin" not in b and "app-version" not in b
+    assert b["Accept"] == "text/html" and b["sec-fetch-mode"] == "navigate"
+
+
+async def test_magazine_does_not_follow_redirect(api):
+    api["/blog/"] = lambda request: httpx.Response(302, headers={"Location": "https://example.com/elsewhere"})
+    with pytest.raises(http.ApiError, match="HTTP 302"):
+        await http.fetch(http.BLOG, html_page=True)
+    assert len(api.calls) == 1
 
 
 def test_is_challenge():
