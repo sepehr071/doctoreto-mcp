@@ -7,7 +7,7 @@ V1 = "/api/web/patient/v1"
 
 
 async def test_dt_search_centers(client, api):
-    api["/search/places"] = fixture("centers.json")
+    api[f"{V1}/places"] = fixture("centers.json")
     args = {
         "type": "laboratory",
         "city": "tehran",
@@ -16,7 +16,7 @@ async def test_dt_search_centers(client, api):
         "online_lab_admission": True,
     }
     data = (await client.call_tool("dt_search_centers", {**args, "open_24h": True, "limit": 1})).structured_content
-    assert api.calls[0].url.host == "api.doctoreto.com" and api.calls[0].url.path == "/search/places"
+    assert api.calls[0].url.host == "api.doctoreto.com" and api.calls[0].url.path == f"{V1}/places"
     assert params(api.calls[0]) == {
         "type": ["laboratory"],
         "city_slug": ["tehran"],
@@ -35,15 +35,27 @@ async def test_dt_search_centers(client, api):
 
 
 async def test_dt_search_centers_near(client, api):
-    api["/search/places-geo"] = fixture("centers_geo.json")
-    args = {"type": "hospital", "near_lat": 35.7, "near_lon": 51.4, "radius_km": 3}
+    far, near = fixture("centers_geo.json")["items"]["data"]
+    outside = {**near, "id": "xxxxxx", "location": {"lat": 35.64, "lon": 51.44}}
+    unlocated = {**near, "id": "yyyyyy", "location": None}
+    api[f"{V1}/places"] = {"items": {"total": 8, "data": [outside, far, unlocated, near]}, "errors": None}
+    args = {"type": "hospital", "city": "tehran", "near_lat": 35.66, "near_lon": 51.43, "radius_km": 2}
     data = (await client.call_tool("dt_search_centers", args)).structured_content
-    sent = params(api.calls[0])
-    assert sent["min_latitude"] == ["35.672973"] and sent["max_latitude"] == ["35.727027"]
-    assert sent["min_longitude"] == ["51.366719"] and sent["zoom"] == ["14"] and sent["type"] == ["hospital"]
-    assert [c["id"] for c in data["centers"]] == ["AVrnak", "MnqaDl"]  # nearest first
-    assert [c["distance_km"] for c in data["centers"]] == [5.2, 6.1]
-    assert data["more_in_area"] == 74
+    assert params(api.calls[0]) == {
+        "type": ["hospital"],
+        "city_slug": ["tehran"],
+        "min_latitude": ["35.641982"],
+        "max_latitude": ["35.678018"],
+        "min_longitude": ["51.407824"],
+        "max_longitude": ["51.452176"],
+        "per_page": ["100"],
+    }
+    assert [c["id"] for c in data["centers"]] == ["AVrnak", "MnqaDl"]
+    assert [c["distance_km"] for c in data["centers"]] == [0.9, 1.8]
+    assert data["more_in_area"] == 4
+    limited = (await client.call_tool("dt_search_centers", {**args, "limit": 1})).structured_content
+    assert [c["id"] for c in limited["centers"]] == ["AVrnak"]
+    assert limited["more_in_area"] == 5
 
 
 async def test_dt_center(client, api):
