@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from typing import Annotated, Any
+from urllib.parse import unquote
 
 from pydantic import Field
 
-from .http import BLOG, fetch
+from .http import BLOG, ApiError, fetch
 from .registry import tool
 from .search import clip, fa, html_text
 
@@ -26,20 +29,39 @@ async def dt_health_articles(
 ) -> dict[str, Any]:
     """Search Doctoreto's health magazine for background on a condition, test or treatment.
 
-    Returns title, link, date and summary; set text_chars to read the articles. Not medical advice.
+    Returns title, link, the date displayed by the magazine, and a summary. Set text_chars to read the articles.
+    The displayed date can reflect an update. Not medical advice.
     """
-    fields = "id,date,link,title,excerpt" + (",content" if text_chars else "")
-    params = {"search": fa(query), "orderby": "relevance", "per_page": limit, "_fields": fields}  # default is newest
-    posts = await fetch(f"{BLOG}/posts", params) or []
-    out = []
-    for p in posts:
-        a = {
-            "title": html_text((p.get("title") or {}).get("rendered")),
-            "url": p.get("link"),
-            "published": (p.get("date") or "")[:10] or None,
-            "summary": clip(html_text((p.get("excerpt") or {}).get("rendered")), 300),
-        }
-        if text_chars:
-            a["text"] = clip(html_text((p.get("content") or {}).get("rendered")), text_chars)
-        out.append(a)
-    return {"articles": out}
+    page = await fetch(BLOG, {"s": fa(query)}, html_page=True)
+    articles = []
+    for card in re.findall(r'<article\b[^>]*class="post-card\b[^"]*"[^>]*>(.*?)</article>', page, re.S):
+        title = re.search(r'<h3 class="post-card__title[^"]*">\s*<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', card, re.S)
+        if not title:
+            continue
+        url = title[1]
+        if not url.startswith(BLOG) or not re.fullmatch(r"[\w\u200c-]+/", unquote(url[len(BLOG) :])):
+            continue
+        summary = re.search(r'<p class="post-card__excerpt[^"]*"[^>]*>(.*?)</p>', card, re.S)
+        articles.append(
+            {"title": html_text(title[2]), "url": url, "summary": clip(html_text(summary[1] if summary else ""), 300)}
+        )
+        if len(articles) == limit:
+            break
+    return {"articles": await asyncio.gather(*(_article(article, text_chars) for article in articles))}
+
+
+async def _article(article: dict[str, Any], text_chars: int) -> dict[str, Any]:
+    try:
+        page = await fetch(article["url"], html_page=True)
+    except ApiError:
+        return article  # The public search card is still available.
+    date = re.search(r'<div class="post-hero__date\b[^"]*">.*?<time datetime="(\d{4}-\d{2}-\d{2})', page, re.S)
+    article["published"] = date[1] if date else None
+    if text_chars:
+        body = re.search(
+            r'<div\b[^>]*class="entry-content\b[^"]*"[^>]*>(.*?)<footer class="wp-block-drto-post-footer\b', page, re.S
+        )
+        if body:
+            text = re.sub(r"<(figure|script|style)\b[^>]*>.*?</\1>", "", body[1], flags=re.S)
+            article["text"] = clip(html_text(text), text_chars)
+    return article
